@@ -1,8 +1,7 @@
 import { createServerFn } from "@tanstack/react-start";
-import { hashPassword } from "better-auth/crypto";
 import { getSql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
-import { isEmail, normalizeEmail, passwordValid } from "@/lib/kakeibo/password";
+import { isEmail, normalizeEmail } from "@/lib/kakeibo/password";
 import { hashToken, hoursFromNow, minutesFromNow, newToken } from "./tokens";
 import { AppError, ForbiddenError } from "./errors";
 
@@ -11,17 +10,6 @@ const LOCK_MINUTES = 15;
 const MAX_FAILURES = 5;
 
 type UserRow = { id: string; email: string; emailVerified: boolean };
-
-async function findUserByEmail(email: string): Promise<UserRow | null> {
-  const sql = await getSql();
-  const rows = await sql<UserRow>`
-    select id, email, "emailVerified" as "emailVerified"
-    from "user"
-    where email = ${email}
-    limit 1
-  `;
-  return rows[0] ?? null;
-}
 
 async function findUserById(id: string): Promise<UserRow | null> {
   const sql = await getSql();
@@ -180,63 +168,6 @@ export const consumeVerification = createServerFn({ method: "POST" })
     }
     await sql`update email_verifications set used_at = now() where id = ${row.id}`;
     await sql`update "user" set "emailVerified" = true, "updatedAt" = now() where id = ${row.user_id}`;
-    return { ok: true };
-  });
-
-export const requestPasswordReset = createServerFn({ method: "POST" })
-  .validator((data: { email: string }) => data)
-  .handler(async ({ data }) => {
-    const email = normalizeEmail(data.email ?? "");
-    const dummy = newToken();
-    if (!isEmail(email)) return { token: dummy };
-    const user = await findUserByEmail(email);
-    if (!user) return { token: dummy };
-    const sql = await getSql();
-    const token = newToken();
-    const expires = hoursFromNow(1).toISOString();
-    await sql`
-      insert into password_reset_tokens (id, user_id, token_hash, expires_at)
-      values (${crypto.randomUUID()}, ${user.id}, ${hashToken(token)}, ${expires})
-    `;
-    return { token };
-  });
-
-export const resetPassword = createServerFn({ method: "POST" })
-  .validator((data: { token: string; password: string }) => data)
-  .handler(async ({ data }) => {
-    const token = (data.token ?? "").trim();
-    const password = data.password ?? "";
-    if (!passwordValid(password)) {
-      throw new AppError("weak_password", "weak", 400);
-    }
-    const sql = await getSql();
-    const rows = await sql<{
-      id: string;
-      user_id: string;
-      expires_at: string | Date;
-      used_at: string | Date | null;
-    }>`
-      select id, user_id, expires_at, used_at
-      from password_reset_tokens
-      where token_hash = ${hashToken(token)}
-      order by expires_at desc
-      limit 1
-    `;
-    const row = rows[0];
-    if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) {
-      throw new AppError("invalid_token", "invalid", 400);
-    }
-    const hash = await hashPassword(password);
-    const updated = await sql`
-      update account
-      set password = ${hash}, "updatedAt" = now()
-      where "userId" = ${row.user_id} and "providerId" = 'credential'
-      returning id
-    `;
-    if (updated.length === 0) {
-      throw new AppError("invalid_token", "invalid", 400);
-    }
-    await sql`update password_reset_tokens set used_at = now() where id = ${row.id}`;
     return { ok: true };
   });
 

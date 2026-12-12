@@ -96,9 +96,6 @@ function LoginForm() {
         </Button>
       </form>
       <div className="mt-5 flex flex-col gap-2 text-sm">
-        <Link to="/forgot-password" className="text-accent">
-          {t("forgotPassword")}
-        </Link>
         <Link to="/register" className="text-muted">
           {t("noAccount")}
         </Link>

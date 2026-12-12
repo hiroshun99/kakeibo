@@ -22,7 +22,7 @@ function RegisterPage() {
 }
 
 function RegisterForm() {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -109,6 +109,9 @@ function RegisterForm() {
             required
           />
         </div>
+        <p className="text-xs leading-relaxed text-muted">
+          {locale === "ja" ? "パスワードを忘れた場合の再設定は現在利用できません。安全な場所に保存してください。" : "Password recovery is unavailable. Store your password securely."}
+        </p>
         <FieldError>{error}</FieldError>
         <Button type="submit" className="w-full" disabled={pending}>
           {pending ? t("loading") : t("signUp")}
