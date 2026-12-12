@@ -1,3 +1,4 @@
+import { DailyLimit } from "@/components/daily-limit";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import { saveProfile } from "@/lib/server/kakeibo";
@@ -33,6 +34,8 @@ function OnboardingForm() {
   const [housingType, setHousingType] = useState<HousingType>("rent");
   const [hasCar, setHasCar] = useState(true);
   const [housingActual, setHousingActual] = useState(0);
+  const [openingSavings, setOpeningSavings] = useState(0);
+  const [dailyLimit,setDailyLimit]=useState<number|null>(null);
   const [insuranceActual, setInsuranceActual] = useState(0);
   const [warn, setWarn] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -57,6 +60,8 @@ function OnboardingForm() {
       setHousingType(boot.profile.housingType);
       setHasCar(boot.profile.hasCar);
       setHousingActual(boot.profile.housingActual);
+      setOpeningSavings(boot.profile.openingSavings);
+      setDailyLimit(boot.profile.dailyLimit);
       setInsuranceActual(boot.profile.insuranceActual);
     }
   }, [boot, navigate, setLocale]);
@@ -85,6 +90,8 @@ function OnboardingForm() {
           housingType,
           hasCar,
           housingActual,
+          openingSavings,
+          dailyLimit,
           insuranceActual,
         },
       });
@@ -208,6 +215,19 @@ function OnboardingForm() {
               minor={insuranceActual}
               onMinor={setInsuranceActual}
             />
+            <div>
+              <MoneyField
+                id="opening-savings"
+                label={locale === "ja" ? "現在の貯金額" : "Current savings"}
+                currency={currency}
+                minor={openingSavings}
+                onMinor={setOpeningSavings}
+              />
+              <p className="mt-1 text-xs text-muted">
+                {locale === "ja" ? "この金額に今後の貯蓄を加算します。今月の残額には含めません。" : "Future savings are added to this amount. It does not affect your monthly balance."}
+              </p>
+            </div>
+            <DailyLimit currency={currency} value={dailyLimit} onChange={setDailyLimit}/>
             {warn ? <p className="text-sm text-danger">{t("essentialOverflow")}</p> : null}
           </>
         ) : null}

@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { validAmount, validDate } from "@/lib/kakeibo/entry";
 import { getSql } from "@/lib/db";
 import { authMiddleware } from "@/lib/auth/middleware";
 import { categoryAlert, monthSurplus } from "@/lib/kakeibo/alerts";
@@ -50,6 +51,16 @@ import { requireVerified } from "./auth-flows";
 
 type Sql = Awaited<ReturnType<typeof getSql>>;
 
+// Closing a period, rebuilding its budget and saving a receipt all touch multiple rows.
+// Serialize these operations per household, including reads that perform month-end work.
+async function withLedger<T>(userId: string, fn: (sql: Sql) => Promise<T>) {
+  const db = await getSql();
+  return db.transaction(async (sql) => {
+    await sql`select id from household_profiles where user_id = ${userId} for update`;
+    return fn(sql);
+  });
+}
+
 type ProfileRow = {
   id: string;
   user_id: string;
@@ -65,6 +76,8 @@ type ProfileRow = {
   cycle_mode: CycleMode;
   payday: number;
   rollover: boolean;
+  opening_savings: number;
+  daily_limit: number | null;
   savings_goal: number;
 };
 
@@ -99,6 +112,8 @@ export type PublicProfile = {
   cycleMode: CycleMode;
   payday: number;
   rollover: boolean;
+  openingSavings: number;
+  dailyLimit: number | null;
   savingsGoal: number;
 };
 
@@ -158,6 +173,7 @@ export type HomePayload = {
     previous: number;
     yearAgo: number;
   };
+  savedTotal: number;
   savingsForecast: SavingsForecast | null;
   subscriptions: SubscriptionHit[];
   quick: { categoryCode: CategoryCode; label: string; lastAmount: number }[];
@@ -201,6 +217,8 @@ function toPublic(row: ProfileRow): PublicProfile {
     cycleMode: row.cycle_mode === "payday" ? "payday" : "calendar",
     payday: clampPayday(Number(row.payday)),
     rollover: asBool(row.rollover),
+    openingSavings: Number(row.opening_savings ?? 0),
+    dailyLimit: row.daily_limit == null ? null : Number(row.daily_limit),
     savingsGoal: Number(row.savings_goal ?? 0),
   };
 }
@@ -209,7 +227,7 @@ async function loadProfile(sql: Sql, userId: string): Promise<ProfileRow | null>
   const rows = await sql<ProfileRow>`
     select id, user_id, locale, currency, net_income, household_size, housing_type,
            has_car, housing_actual, insurance_actual, onboarding_completed_at,
-           cycle_mode, payday, rollover, savings_goal
+           cycle_mode, payday, rollover, savings_goal, daily_limit, opening_savings
     from household_profiles
     where user_id = ${userId}
     limit 1
@@ -444,7 +462,9 @@ async function ensureLifecycle(sql: Sql, userId: string, profile: ProfileRow): P
   `;
 
   for (const b of budgets) {
-    if (!asBool(b.closed) && compareYearMonth(b.year_month, currentId) < 0) {
+    // A previous cycle setting may have left an overlapping, unfinished budget.
+    if (!asBool(b.closed) && boundsOf(b.year_month).end < now.ymd &&
+        profilePeriodId(profile, boundsOf(b.year_month).start) === b.year_month) {
       await syncSurplus(sql, userId, b, profile.locale, true);
     }
   }
@@ -490,12 +510,16 @@ function parseProfileInput(data: {
   cycleMode?: string;
   payday?: number;
   rollover?: boolean;
+  openingSavings?: number;
+  dailyLimit?: number | null;
   savingsGoal?: number;
 }): Omit<ProfileInput, "currency"> & {
   currency?: Currency;
   cycleMode?: CycleMode;
   payday?: number;
   rollover?: boolean;
+  openingSavings?: number;
+  dailyLimit?: number | null;
   savingsGoal?: number;
 } {
   const locale = parseLocale(data.locale);
@@ -525,6 +549,14 @@ function parseProfileInput(data: {
   }
   const payday = data.payday == null ? undefined : clampPayday(Number(data.payday));
   const rollover = data.rollover == null ? undefined : Boolean(data.rollover);
+  const openingSavings = data.openingSavings;
+  if (openingSavings !== undefined && (!Number.isSafeInteger(openingSavings) || openingSavings < 0)) {
+    throw new AppError("invalid", "openingSavings", 400);
+  }
+  const dailyLimit = data.dailyLimit;
+  if (dailyLimit != null && (!Number.isSafeInteger(dailyLimit) || dailyLimit < 0)) {
+    throw new AppError("invalid", "dailyLimit", 400);
+  }
   let savingsGoal: number | undefined;
   if (data.savingsGoal != null) {
     const goal = Math.trunc(Number(data.savingsGoal));
@@ -545,6 +577,8 @@ function parseProfileInput(data: {
     cycleMode,
     payday,
     rollover,
+    openingSavings,
+    dailyLimit,
     savingsGoal,
   };
 }
@@ -577,73 +611,83 @@ export const saveProfile = createServerFn({ method: "POST" })
       cycleMode?: string;
       payday?: number;
       rollover?: boolean;
+      openingSavings?: number;
+      dailyLimit?: number | null;
       savingsGoal?: number;
     }) => data,
   )
   .handler(async ({ context, data }) => {
     await requireVerified(context.userId);
     const parsed = parseProfileInput(data);
-    const sql = await getSql();
-    const existing = await loadProfile(sql, context.userId);
-    if (!existing) {
-      if (!parsed.currency || !CURRENCIES.includes(parsed.currency)) {
-        throw new AppError("invalid", "currency", 400);
+    return withLedger(context.userId, async (sql) => {
+      const existing = await loadProfile(sql, context.userId);
+      if (!existing) {
+        if (!parsed.currency || !CURRENCIES.includes(parsed.currency)) {
+          throw new AppError("invalid", "currency", 400);
+        }
+        await sql`
+          insert into household_profiles (
+            id, user_id, locale, currency, net_income, household_size, housing_type,
+            has_car, housing_actual, insurance_actual, cycle_mode, payday, rollover, daily_limit, opening_savings
+          ) values (
+            ${crypto.randomUUID()}, ${context.userId}, ${parsed.locale}, ${parsed.currency},
+            ${parsed.netIncome}, ${parsed.householdSize}, ${parsed.housingType},
+            ${parsed.hasCar}, ${parsed.housingActual}, ${parsed.insuranceActual},
+            ${parsed.cycleMode ?? "calendar"}, ${parsed.payday ?? 25}, ${parsed.rollover ?? true}, ${parsed.dailyLimit ?? null}, ${parsed.openingSavings ?? 0}
+          )
+        `;
+      } else {
+        await sql`
+          update household_profiles
+          set locale = ${parsed.locale},
+              net_income = ${parsed.netIncome},
+              household_size = ${parsed.householdSize},
+              housing_type = ${parsed.housingType},
+              has_car = ${parsed.hasCar},
+              housing_actual = ${parsed.housingActual},
+              insurance_actual = ${parsed.insuranceActual},
+              cycle_mode = coalesce(${parsed.cycleMode ?? null}, cycle_mode),
+              payday = coalesce(${parsed.payday ?? null}, payday),
+              rollover = coalesce(${parsed.rollover ?? null}, rollover),
+              opening_savings = coalesce(${parsed.openingSavings ?? null}, opening_savings),
+              daily_limit = case when ${parsed.dailyLimit === undefined} then daily_limit else ${parsed.dailyLimit ?? null}::bigint end,
+              savings_goal = coalesce(${parsed.savingsGoal ?? null}, savings_goal),
+              updated_at = now()
+          where user_id = ${context.userId}
+        `;
       }
-      await sql`
-        insert into household_profiles (
-          id, user_id, locale, currency, net_income, household_size, housing_type,
-          has_car, housing_actual, insurance_actual, cycle_mode, payday, rollover
-        ) values (
-          ${crypto.randomUUID()}, ${context.userId}, ${parsed.locale}, ${parsed.currency},
-          ${parsed.netIncome}, ${parsed.householdSize}, ${parsed.housingType},
-          ${parsed.hasCar}, ${parsed.housingActual}, ${parsed.insuranceActual},
-          ${parsed.cycleMode ?? "calendar"}, ${parsed.payday ?? 25}, ${parsed.rollover ?? true}
-        )
-      `;
-    } else {
-      await sql`
-        update household_profiles
-        set locale = ${parsed.locale},
-            net_income = ${parsed.netIncome},
-            household_size = ${parsed.householdSize},
-            housing_type = ${parsed.housingType},
-            has_car = ${parsed.hasCar},
-            housing_actual = ${parsed.housingActual},
-            insurance_actual = ${parsed.insuranceActual},
-            cycle_mode = coalesce(${parsed.cycleMode ?? null}, cycle_mode),
-            payday = coalesce(${parsed.payday ?? null}, payday),
-            rollover = coalesce(${parsed.rollover ?? null}, rollover),
-            savings_goal = coalesce(${parsed.savingsGoal ?? null}, savings_goal),
-            updated_at = now()
-        where user_id = ${context.userId}
-      `;
-    }
-    const profile = (await loadProfile(sql, context.userId))!;
-    if (profile.onboarding_completed_at) {
-      const ym = profilePeriodId(profile);
-      await persistBudget(sql, context.userId, ym, profile, true);
-    }
-    return { profile: toPublic(profile) };
+      const profile = (await loadProfile(sql, context.userId))!;
+      if (profile.onboarding_completed_at) {
+        const ym = profilePeriodId(profile);
+        const recalculate = !existing || existing.net_income !== profile.net_income ||
+          existing.household_size !== profile.household_size || existing.has_car !== profile.has_car ||
+          existing.housing_type !== profile.housing_type || existing.housing_actual !== profile.housing_actual ||
+          existing.insurance_actual !== profile.insurance_actual;
+        await persistBudget(sql, context.userId, ym, profile, recalculate);
+      }
+      return { profile: toPublic(profile) };
+    });
   });
 
 export const completeOnboarding = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile) throw new AppError("invalid", "profile", 400);
-    if (!profile.onboarding_completed_at) {
-      await sql`
-        update household_profiles
-        set onboarding_completed_at = now(), updated_at = now()
-        where user_id = ${context.userId}
-      `;
-    }
-    const next = (await loadProfile(sql, context.userId))!;
-    const ym = profilePeriodId(next);
-    await persistBudget(sql, context.userId, ym, next, true);
-    return { profile: toPublic(next) };
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile) throw new AppError("invalid", "profile", 400);
+      if (!profile.onboarding_completed_at) {
+        await sql`
+          update household_profiles
+          set onboarding_completed_at = now(), updated_at = now()
+          where user_id = ${context.userId}
+        `;
+      }
+      const next = (await loadProfile(sql, context.userId))!;
+      const ym = profilePeriodId(next);
+      await persistBudget(sql, context.userId, ym, next, true);
+      return { profile: toPublic(next) };
+    });
   });
 
 export const previewBudget = createServerFn({ method: "POST" })
@@ -792,10 +836,12 @@ async function buildHome(
     .filter((c) => !weekSkip.has(c.categoryCode))
     .reduce((s, c) => s + c.budgetAmount, 0);
   const weekSlice = isCurrentMonth ? weekWindow(bounds.start, bounds.end, now.ymd) : null;
+  let spentToday = 0;
   let week: HomePayload["week"] = null;
   if (weekSlice) {
-    const rows = await sql<{ spent: number }>`
-      select coalesce(sum(amount), 0) as spent
+    const rows = await sql<{ spent: number; today: number }>`
+      select coalesce(sum(amount), 0) as spent,
+             coalesce(sum(amount) filter (where txn_date = ${now.ymd}), 0) as today
       from transactions
       where user_id = ${userId}
         and kind = 'expense'
@@ -804,6 +850,7 @@ async function buildHome(
         and txn_date >= ${weekSlice.start}
         and txn_date <= ${weekSlice.end}
     `;
+    spentToday = Number(rows[0]?.today ?? 0);
     const weekSpent = Number(rows[0]?.spent ?? 0);
     const budgetAmount = weekBudget(spendable, periodDays, weekSlice.days);
     const md = (ymd: string) => {
@@ -881,6 +928,9 @@ async function buildHome(
       })
     : null;
 
+  if (pace && profile.daily_limit != null) {
+    pace.todayAllowance = Math.max(0, Number(profile.daily_limit) - spentToday);
+  }
   const history = budget ? await recentSpends(sql, userId, ym) : [];
   const suggested = budget
     ? recommendFromHistory({
@@ -911,16 +961,18 @@ async function buildHome(
     yearAgo: livingSpend(yearAgoSpent.byCategory),
   };
 
+  const savedRows = await sql<{ saved: number }>`
+    select coalesce(sum(amount), 0) as saved
+    from transactions
+    where user_id = ${userId}
+      and category_code = 'savings'
+      and txn_date <= ${isCurrentMonth ? now.ymd : bounds.end}
+      and kind = 'expense'
+      and deleted_at is null
+  `;
+  const savedTotal = Number(profile.opening_savings) + Number(savedRows[0]?.saved ?? 0);
   let savingsForecast: SavingsForecast | null = null;
   if (isCurrentMonth && Number(profile.savings_goal) > 0) {
-    const savedRows = await sql<{ saved: number }>`
-      select coalesce(sum(amount), 0) as saved
-      from transactions
-      where user_id = ${userId}
-        and category_code = 'savings'
-        and kind = 'expense'
-        and deleted_at is null
-    `;
     const priorBudgets = await sql<{ year_month: string }>`
       select year_month from monthly_budgets
       where user_id = ${userId} and year_month < ${ym}
@@ -935,7 +987,7 @@ async function buildHome(
     const planned = Number(lineByCode.get("savings")?.budget_amount ?? 0) + extra.savings;
     savingsForecast = forecastSavings({
       goal: Number(profile.savings_goal),
-      saved: Number(savedRows[0]?.saved ?? 0),
+      saved: savedTotal,
       monthlyPace: savingsPace(priorSavings, planned),
       today: now.ymd,
     });
@@ -965,6 +1017,7 @@ async function buildHome(
     pace,
     recommendations,
     compare,
+    savedTotal,
     savingsForecast,
     subscriptions,
     quick,
@@ -976,12 +1029,13 @@ export const loadHome = createServerFn({ method: "POST" })
   .validator((data: { month?: string } | undefined) => data ?? {})
   .handler(async ({ context, data }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile || !profile.onboarding_completed_at) {
-      throw new AppError("onboarding", "incomplete", 400);
-    }
-    return buildHome(sql, context.userId, profile, data?.month);
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile || !profile.onboarding_completed_at) {
+        throw new AppError("onboarding", "incomplete", 400);
+      }
+      return buildHome(sql, context.userId, profile, data?.month);
+    });
   });
 
 export const loadTransactions = createServerFn({ method: "POST" })
@@ -989,62 +1043,63 @@ export const loadTransactions = createServerFn({ method: "POST" })
   .validator((data: { month?: string } | undefined) => data ?? {})
   .handler(async ({ context, data }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile || !profile.onboarding_completed_at) {
-      throw new AppError("onboarding", "incomplete", 400);
-    }
-    await ensureLifecycle(sql, context.userId, profile);
-    const zone = householdTimeZone(profile.currency);
-    const now = zonedNow(zone);
-    const currentId = profilePeriodId(profile, now.ymd);
-    const ym = data?.month && isPeriodId(data.month) ? data.month : currentId;
-    const { start, end } = boundsOf(ym);
-    const rows = await sql<{
-      id: string;
-      category_code: CategoryCode;
-      amount: number;
-      txn_date: string;
-      memo: string | null;
-      source: "user" | "system";
-      created_at: string | Date;
-      merchant: string | null;
-      recurring: boolean;
-      kind: "expense" | "income";
-      income_allocation: "pool" | "savings" | null;
-      receipt_id: string | null;
-    }>`
-      select id, category_code, amount, txn_date, memo, source, created_at,
-             merchant, recurring, kind, income_allocation, receipt_id
-      from transactions
-      where user_id = ${context.userId}
-        and txn_date >= ${start}
-        and txn_date <= ${end}
-        and deleted_at is null
-      order by txn_date desc, created_at desc
-    `;
-    const items: TxnPayload[] = rows.map((r) => ({
-      id: r.id,
-      categoryCode: r.category_code,
-      amount: Number(r.amount),
-      txnDate: String(r.txn_date).slice(0, 10),
-      memo: r.memo,
-      source: r.source,
-      createdAt: iso(r.created_at) ?? "",
-      merchant: r.merchant,
-      recurring: asBool(r.recurring),
-      kind: r.kind === "income" ? "income" : "expense",
-      incomeAllocation: r.income_allocation === "savings" ? "savings" : r.income_allocation === "pool" ? "pool" : null,
-      receiptId: r.receipt_id,
-    }));
-    return {
-      month: ym,
-      periodLabel: periodLabel(ym, profile.locale),
-      currentYearMonth: currentId,
-      todayYmd: now.ymd,
-      profile: toPublic(profile),
-      items,
-    };
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile || !profile.onboarding_completed_at) {
+        throw new AppError("onboarding", "incomplete", 400);
+      }
+      await ensureLifecycle(sql, context.userId, profile);
+      const zone = householdTimeZone(profile.currency);
+      const now = zonedNow(zone);
+      const currentId = profilePeriodId(profile, now.ymd);
+      const ym = data?.month && isPeriodId(data.month) ? data.month : currentId;
+      const { start, end } = boundsOf(ym);
+      const rows = await sql<{
+        id: string;
+        category_code: CategoryCode;
+        amount: number;
+        txn_date: string;
+        memo: string | null;
+        source: "user" | "system";
+        created_at: string | Date;
+        merchant: string | null;
+        recurring: boolean;
+        kind: "expense" | "income";
+        income_allocation: "pool" | "savings" | null;
+        receipt_id: string | null;
+      }>`
+        select id, category_code, amount, txn_date, memo, source, created_at,
+               merchant, recurring, kind, income_allocation, receipt_id
+        from transactions
+        where user_id = ${context.userId}
+          and txn_date >= ${start}
+          and txn_date <= ${end}
+          and deleted_at is null
+        order by txn_date desc, created_at desc
+      `;
+      const items: TxnPayload[] = rows.map((r) => ({
+        id: r.id,
+        categoryCode: r.category_code,
+        amount: Number(r.amount),
+        txnDate: String(r.txn_date).slice(0, 10),
+        memo: r.memo,
+        source: r.source,
+        createdAt: iso(r.created_at) ?? "",
+        merchant: r.merchant,
+        recurring: asBool(r.recurring),
+        kind: r.kind === "income" ? "income" : "expense",
+        incomeAllocation: r.income_allocation === "savings" ? "savings" : r.income_allocation === "pool" ? "pool" : null,
+        receiptId: r.receipt_id,
+      }));
+      return {
+        month: ym,
+        periodLabel: periodLabel(ym, profile.locale),
+        currentYearMonth: currentId,
+        todayYmd: now.ymd,
+        profile: toPublic(profile),
+        items,
+      };
+    });
   });
 
 function parseTxnInput(data: {
@@ -1053,12 +1108,12 @@ function parseTxnInput(data: {
   txnDate: string;
   memo?: string | null;
 }) {
-  const amount = Math.trunc(Number(data.amount));
-  if (!Number.isFinite(amount) || amount <= 0) throw new AppError("invalid", "amount", 400);
+  const amount = data.amount;
+  if (!validAmount(amount)) throw new AppError("invalid", "amount", 400);
   const category = CATEGORIES.find((c) => c.code === data.categoryCode);
   if (!category) throw new AppError("invalid", "category", 400);
-  const txnDate = String(data.txnDate ?? "").slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(txnDate)) throw new AppError("invalid", "date", 400);
+  const txnDate = data.txnDate;
+  if (!validDate(txnDate)) throw new AppError("invalid", "date", 400);
   const memoRaw = (data.memo ?? "").trim();
   if (memoRaw.length > 100) throw new AppError("invalid", "memo", 400);
   return {
@@ -1097,8 +1152,8 @@ function parseEntry(data: {
   incomeAllocation?: string;
   lines?: { categoryCode: string; amount: number }[];
 }) {
-  const txnDate = String(data.txnDate ?? "").slice(0, 10);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(txnDate)) throw new AppError("invalid", "date", 400);
+  const txnDate = data.txnDate;
+  if (!validDate(txnDate)) throw new AppError("invalid", "date", 400);
   const memoRaw = (data.memo ?? "").trim();
   if (memoRaw.length > 100) throw new AppError("invalid", "memo", 400);
   const merchantRaw = (data.merchant ?? "").trim();
@@ -1113,8 +1168,8 @@ function parseEntry(data: {
         : [{ categoryCode: data.categoryCode ?? "", amount: data.amount }];
   if (raw.length < 1 || raw.length > 6) throw new AppError("invalid", "lines", 400);
   const lines: EntryLine[] = raw.map((line) => {
-    const amount = Math.trunc(Number(line.amount));
-    if (!Number.isFinite(amount) || amount <= 0) throw new AppError("invalid", "amount", 400);
+    const amount = line.amount;
+    if (!validAmount(amount)) throw new AppError("invalid", "amount", 400);
     const category = CATEGORIES.find((c) => c.code === line.categoryCode);
     if (!category) throw new AppError("invalid", "category", 400);
     return { categoryCode: category.code, amount };
@@ -1134,6 +1189,7 @@ export const createTransaction = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .validator(
     (data: {
+      requestId?: string;
       amount?: number;
       categoryCode?: string;
       txnDate: string;
@@ -1147,32 +1203,51 @@ export const createTransaction = createServerFn({ method: "POST" })
   )
   .handler(async ({ context, data }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile || !profile.onboarding_completed_at) {
-      throw new AppError("onboarding", "incomplete", 400);
-    }
-    const parsed = parseEntry(data);
-    const today = zonedNow(householdTimeZone(profile.currency)).ymd;
-    if (parsed.txnDate > today) throw new AppError("future_date", "future", 400);
-    const receiptId = parsed.lines.length > 1 ? crypto.randomUUID() : null;
-    const ids: string[] = [];
-    for (const line of parsed.lines) {
-      const id = crypto.randomUUID();
-      ids.push(id);
-      await sql`
-        insert into transactions (
-          id, user_id, category_code, amount, txn_date, memo, source,
-          merchant, receipt_id, recurring, kind, income_allocation
-        ) values (
-          ${id}, ${context.userId}, ${line.categoryCode}, ${line.amount},
-          ${parsed.txnDate}, ${parsed.memo}, 'user',
-          ${parsed.merchant}, ${receiptId}, ${parsed.recurring}, ${parsed.kind}, ${parsed.allocation}
-        )
-      `;
-    }
-    await afterTxnChange(sql, context.userId, profile, parsed.txnDate);
-    return { id: ids[0]! };
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile || !profile.onboarding_completed_at) {
+        throw new AppError("onboarding", "incomplete", 400);
+      }
+      const parsed = parseEntry(data);
+      const today = zonedNow(householdTimeZone(profile.currency)).ymd;
+      if (parsed.txnDate > today) throw new AppError("future_date", "future", 400);
+      const requestId = data.requestId ?? null;
+      if (requestId !== null && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(requestId))
+        throw new AppError("invalid", "requestId", 400);
+      let requestHash: string | null = null;
+      if (requestId) {
+        const { hashToken } = await import("./tokens");
+        requestHash = hashToken(JSON.stringify(parsed));
+        const [previous] = await sql<{id: string; request_hash: string; deleted_at: unknown}>`
+          select id, request_hash, deleted_at from transactions
+          where user_id = ${context.userId} and request_id = ${requestId}
+        `;
+        if (previous) {
+          if (previous.deleted_at || previous.request_hash !== requestHash)
+            throw new AppError("invalid", "request_conflict", 409);
+          return { id: previous.id };
+        }
+      }
+      const receiptId = parsed.lines.length > 1 ? crypto.randomUUID() : null;
+      const ids: string[] = [];
+      for (const line of parsed.lines) {
+        const id = crypto.randomUUID();
+        ids.push(id);
+        await sql`
+          insert into transactions (
+            id, user_id, category_code, amount, txn_date, memo, source,
+            merchant, receipt_id, recurring, kind, income_allocation, request_id, request_hash
+          ) values (
+            ${id}, ${context.userId}, ${line.categoryCode}, ${line.amount},
+            ${parsed.txnDate}, ${parsed.memo}, 'user',
+            ${parsed.merchant}, ${receiptId}, ${parsed.recurring}, ${parsed.kind}, ${parsed.allocation},
+            ${ids.length === 1 ? requestId : null}, ${ids.length === 1 ? requestHash : null}
+          )
+        `;
+      }
+      await afterTxnChange(sql, context.userId, profile, parsed.txnDate);
+      return { id: ids[0]! };
+    });
   });
 
 export const updateTransaction = createServerFn({ method: "POST" })
@@ -1191,56 +1266,60 @@ export const updateTransaction = createServerFn({ method: "POST" })
   )
   .handler(async ({ context, data }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile || !profile.onboarding_completed_at) {
-      throw new AppError("onboarding", "incomplete", 400);
-    }
-    const parsed = parseTxnInput(data);
-    const today = zonedNow(householdTimeZone(profile.currency)).ymd;
-    if (parsed.txnDate > today) throw new AppError("future_date", "future", 400);
-    const merchantRaw = (data.merchant ?? "").trim();
-    if (merchantRaw.length > 40) throw new AppError("invalid", "merchant", 400);
-    const existing = await sql<{
-      id: string;
-      txn_date: string;
-      kind: string;
-      source: "user" | "system";
-      merchant: string | null;
-      recurring: boolean;
-      income_allocation: string | null;
-    }>`
-      select id, txn_date, kind, source, merchant, recurring, income_allocation
-      from transactions
-      where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
-      limit 1
-    `;
-    if (!existing[0]) throw new AppError("not_found", "missing", 404);
-    const row = existing[0];
-    const income = row.kind === "income";
-    const allocation = income
-      ? data.incomeAllocation === "savings"
-        ? "savings"
-        : "pool"
-      : null;
-    const categoryCode = income ? (allocation === "savings" ? "savings" : "other") : parsed.categoryCode;
-    const merchant = data.merchant === undefined ? row.merchant : merchantRaw.length ? merchantRaw : null;
-    const recurring = !income && row.source === "user" ? Boolean(data.recurring) : false;
-    await sql`
-      update transactions
-      set category_code = ${categoryCode},
-          amount = ${parsed.amount},
-          txn_date = ${parsed.txnDate},
-          memo = ${parsed.memo},
-          merchant = ${merchant},
-          recurring = ${recurring},
-          income_allocation = ${allocation},
-          updated_at = now()
-      where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
-    `;
-    await afterTxnChange(sql, context.userId, profile, String(row.txn_date).slice(0, 10));
-    await afterTxnChange(sql, context.userId, profile, parsed.txnDate);
-    return { ok: true };
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile || !profile.onboarding_completed_at) {
+        throw new AppError("onboarding", "incomplete", 400);
+      }
+      const parsed = parseTxnInput(data);
+      const today = zonedNow(householdTimeZone(profile.currency)).ymd;
+      if (parsed.txnDate > today) throw new AppError("future_date", "future", 400);
+      const merchantRaw = (data.merchant ?? "").trim();
+      if (merchantRaw.length > 40) throw new AppError("invalid", "merchant", 400);
+      const existing = await sql<{
+        id: string;
+        txn_date: string;
+        kind: string;
+        source: "user" | "system";
+        merchant: string | null;
+        recurring: boolean;
+        income_allocation: string | null;
+      }>`
+        select id, txn_date, kind, source, merchant, recurring, income_allocation
+        from transactions
+        where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
+        limit 1
+      `;
+      if (!existing[0]) throw new AppError("not_found", "missing", 404);
+      const row = existing[0];
+      if (row.source === "system") throw new AppError("invalid", "automatic_savings", 400);
+      const income = row.kind === "income";
+      const allocation = income
+        ? data.incomeAllocation === "savings"
+          ? "savings"
+          : "pool"
+        : null;
+      const categoryCode = income ? (allocation === "savings" ? "savings" : "other") : parsed.categoryCode;
+      const merchant = data.merchant === undefined ? row.merchant : merchantRaw.length ? merchantRaw : null;
+      const recurring = !income && Boolean(data.recurring);
+      await sql`
+        update transactions
+        set category_code = ${categoryCode},
+            amount = ${parsed.amount},
+            txn_date = ${parsed.txnDate},
+            memo = ${parsed.memo},
+            merchant = ${merchant},
+            recurring = ${recurring},
+            income_allocation = ${allocation},
+            updated_at = now()
+        where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
+      `;
+      const oldDate = String(row.txn_date).slice(0, 10);
+      if (profilePeriodId(profile, oldDate) !== profilePeriodId(profile, parsed.txnDate))
+        await afterTxnChange(sql, context.userId, profile, oldDate);
+      await afterTxnChange(sql, context.userId, profile, parsed.txnDate);
+      return { ok: true };
+    });
   });
 
 export const deleteTransaction = createServerFn({ method: "POST" })
@@ -1248,37 +1327,38 @@ export const deleteTransaction = createServerFn({ method: "POST" })
   .validator((data: { id: string }) => data)
   .handler(async ({ context, data }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile || !profile.onboarding_completed_at) {
-      throw new AppError("onboarding", "incomplete", 400);
-    }
-    const existing = await sql<{
-      id: string;
-      txn_date: string;
-      source: "user" | "system";
-    }>`
-      select id, txn_date, source from transactions
-      where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
-      limit 1
-    `;
-    if (!existing[0]) throw new AppError("not_found", "missing", 404);
-    await sql`
-      update transactions
-      set deleted_at = now(), updated_at = now()
-      where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
-    `;
-    if (existing[0].source === "system") {
-      const periodId = profilePeriodId(profile, String(existing[0].txn_date).slice(0, 10));
-      await sql`
-        update monthly_budgets
-        set system_txn_status = 'user_deleted'
-        where user_id = ${context.userId} and year_month = ${periodId}
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile || !profile.onboarding_completed_at) {
+        throw new AppError("onboarding", "incomplete", 400);
+      }
+      const existing = await sql<{
+        id: string;
+        txn_date: string;
+        source: "user" | "system";
+      }>`
+        select id, txn_date, source from transactions
+        where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
+        limit 1
       `;
-    } else {
-      await afterTxnChange(sql, context.userId, profile, String(existing[0].txn_date).slice(0, 10));
-    }
-    return { ok: true };
+      if (!existing[0]) throw new AppError("not_found", "missing", 404);
+      await sql`
+        update transactions
+        set deleted_at = now(), updated_at = now()
+        where id = ${data.id} and user_id = ${context.userId} and deleted_at is null
+      `;
+      if (existing[0].source === "system") {
+        const periodId = profilePeriodId(profile, String(existing[0].txn_date).slice(0, 10));
+        await sql`
+          update monthly_budgets
+          set system_txn_status = 'user_deleted'
+          where user_id = ${context.userId} and year_month = ${periodId}
+        `;
+      } else {
+        await afterTxnChange(sql, context.userId, profile, String(existing[0].txn_date).slice(0, 10));
+      }
+      return { ok: true };
+    });
   });
 
 export const getTransaction = createServerFn({ method: "POST" })
@@ -1419,41 +1499,42 @@ export const applyRecommendations = createServerFn({ method: "POST" })
   .middleware([authMiddleware])
   .handler(async ({ context }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile || !profile.onboarding_completed_at) throw new AppError("onboarding", "incomplete", 400);
-    const periodId = profilePeriodId(profile);
-    const budgets = await sql<BudgetRow>`
-      select id, user_id, year_month, net_income_snapshot, shortage, closed, system_txn_status
-      from monthly_budgets
-      where user_id = ${context.userId} and year_month = ${periodId}
-      limit 1
-    `;
-    const budget = budgets[0];
-    if (!budget) throw new AppError("invalid", "budget", 400);
-    const lines = await sql<LineRow>`
-      select category_code, ratio_pct, budget_amount, compressed, mandatory_override
-      from monthly_budget_lines
-      where monthly_budget_id = ${budget.id}
-    `;
-    const suggested = recommendFromHistory({
-      netIncome: Number(budget.net_income_snapshot),
-      lines: lines.map((line) => ({
-        categoryCode: line.category_code,
-        budgetAmount: Number(line.budget_amount),
-      })),
-      periods: await recentSpends(sql, context.userId, periodId),
-    });
-    if (!suggested) return { ok: false };
-    for (const row of suggested) {
-      if (row.locked || row.recommended === row.current) continue;
-      await sql`
-        update monthly_budget_lines
-        set budget_amount = ${row.recommended}
-        where monthly_budget_id = ${budget.id} and category_code = ${row.categoryCode}
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile || !profile.onboarding_completed_at) throw new AppError("onboarding", "incomplete", 400);
+      const periodId = profilePeriodId(profile);
+      const budgets = await sql<BudgetRow>`
+        select id, user_id, year_month, net_income_snapshot, shortage, closed, system_txn_status
+        from monthly_budgets
+        where user_id = ${context.userId} and year_month = ${periodId}
+        limit 1
       `;
-    }
-    return { ok: true };
+      const budget = budgets[0];
+      if (!budget) throw new AppError("invalid", "budget", 400);
+      const lines = await sql<LineRow>`
+        select category_code, ratio_pct, budget_amount, compressed, mandatory_override
+        from monthly_budget_lines
+        where monthly_budget_id = ${budget.id}
+      `;
+      const suggested = recommendFromHistory({
+        netIncome: Number(budget.net_income_snapshot),
+        lines: lines.map((line) => ({
+          categoryCode: line.category_code,
+          budgetAmount: Number(line.budget_amount),
+        })),
+        periods: await recentSpends(sql, context.userId, periodId),
+      });
+      if (!suggested) return { ok: false };
+      for (const row of suggested) {
+        if (row.locked || row.recommended === row.current) continue;
+        await sql`
+          update monthly_budget_lines
+          set budget_amount = ${row.recommended}
+          where monthly_budget_id = ${budget.id} and category_code = ${row.categoryCode}
+        `;
+      }
+      return { ok: true };
+    });
   });
 
 const QUICK_FALLBACK: CategoryCode[] = [
@@ -1531,54 +1612,55 @@ export const loadTrends = createServerFn({ method: "POST" })
   .validator((data: { month?: string } | undefined) => data ?? {})
   .handler(async ({ context, data }) => {
     await requireVerified(context.userId);
-    const sql = await getSql();
-    const profile = await loadProfile(sql, context.userId);
-    if (!profile || !profile.onboarding_completed_at) throw new AppError("onboarding", "incomplete", 400);
-    await ensureLifecycle(sql, context.userId, profile);
-    const now = zonedNow(householdTimeZone(profile.currency));
-    const currentId = profilePeriodId(profile, now.ymd);
-    const ym = data?.month && isPeriodId(data.month) ? data.month : currentId;
-    const ids = [5, 4, 3, 2, 1, 0].map((delta) => shiftPeriodId(ym, -delta));
-    const start = boundsOf(ids[0]!).start;
-    const end = boundsOf(ids[ids.length - 1]!).end;
-    const rows = await sql<{ category_code: string; amount: number; txn_date: string }>`
-      select category_code, amount, txn_date
-      from transactions
-      where user_id = ${context.userId}
-        and kind = 'expense'
-        and deleted_at is null
-        and txn_date >= ${start}
-        and txn_date <= ${end}
-    `;
-    const windows = ids.map((id) => ({ id, ...boundsOf(id) }));
-    const byPeriod = new Map<string, Record<string, number>>(ids.map((id) => [id, {}]));
-    for (const row of rows) {
-      if (row.category_code === "savings") continue;
-      const ymd = String(row.txn_date).slice(0, 10);
-      const window = windows.find((item) => ymd >= item.start && ymd <= item.end);
-      if (!window) continue;
-      const bag = byPeriod.get(window.id)!;
-      bag[row.category_code] = (bag[row.category_code] ?? 0) + Number(row.amount);
-    }
-    const periods = ids.map((id) => ({ id, byCategory: byPeriod.get(id) ?? {} }));
-    const yearAgo = await spentBreakdown(sql, context.userId, shiftPeriodId(ym, -12));
-    const series = buildCategoryTrends(periods);
-    return {
-      month: ym,
-      currentYearMonth: currentId,
-      periodLabel: periodLabel(ym, profile.locale),
-      isCurrentMonth: ym === currentId,
-      currency: profile.currency,
-      compare: {
-        current: livingSpend(periods[periods.length - 1]?.byCategory ?? {}),
-        previous: livingSpend(periods[periods.length - 2]?.byCategory ?? {}),
-        yearAgo: livingSpend(yearAgo.byCategory),
-      },
-      periods: ids.map((id) => ({ id, label: tickLabel(id) })),
-      categories: series.map((row) => ({
-        ...row,
-        label: categoryLabel(row.categoryCode, profile.locale),
-      })),
-    } satisfies TrendsPayload;
+    return withLedger(context.userId, async (sql) => {
+      const profile = await loadProfile(sql, context.userId);
+      if (!profile || !profile.onboarding_completed_at) throw new AppError("onboarding", "incomplete", 400);
+      await ensureLifecycle(sql, context.userId, profile);
+      const now = zonedNow(householdTimeZone(profile.currency));
+      const currentId = profilePeriodId(profile, now.ymd);
+      const ym = data?.month && isPeriodId(data.month) ? data.month : currentId;
+      const ids = [5, 4, 3, 2, 1, 0].map((delta) => shiftPeriodId(ym, -delta));
+      const start = boundsOf(ids[0]!).start;
+      const end = boundsOf(ids[ids.length - 1]!).end;
+      const rows = await sql<{ category_code: string; amount: number; txn_date: string }>`
+        select category_code, amount, txn_date
+        from transactions
+        where user_id = ${context.userId}
+          and kind = 'expense'
+          and deleted_at is null
+          and txn_date >= ${start}
+          and txn_date <= ${end}
+      `;
+      const windows = ids.map((id) => ({ id, ...boundsOf(id) }));
+      const byPeriod = new Map<string, Record<string, number>>(ids.map((id) => [id, {}]));
+      for (const row of rows) {
+        if (row.category_code === "savings") continue;
+        const ymd = String(row.txn_date).slice(0, 10);
+        const window = windows.find((item) => ymd >= item.start && ymd <= item.end);
+        if (!window) continue;
+        const bag = byPeriod.get(window.id)!;
+        bag[row.category_code] = (bag[row.category_code] ?? 0) + Number(row.amount);
+      }
+      const periods = ids.map((id) => ({ id, byCategory: byPeriod.get(id) ?? {} }));
+      const yearAgo = await spentBreakdown(sql, context.userId, shiftPeriodId(ym, -12));
+      const series = buildCategoryTrends(periods);
+      return {
+        month: ym,
+        currentYearMonth: currentId,
+        periodLabel: periodLabel(ym, profile.locale),
+        isCurrentMonth: ym === currentId,
+        currency: profile.currency,
+        compare: {
+          current: livingSpend(periods[periods.length - 1]?.byCategory ?? {}),
+          previous: livingSpend(periods[periods.length - 2]?.byCategory ?? {}),
+          yearAgo: livingSpend(yearAgo.byCategory),
+        },
+        periods: ids.map((id) => ({ id, label: tickLabel(id) })),
+        categories: series.map((row) => ({
+          ...row,
+          label: categoryLabel(row.categoryCode, profile.locale),
+        })),
+      } satisfies TrendsPayload;
+    });
   });
 

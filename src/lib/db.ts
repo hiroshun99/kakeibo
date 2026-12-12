@@ -27,6 +27,7 @@ export const dbSource: DbSource = databaseUrl ? "neon" : "pglite";
  *   const rows2 = await sql.query("select * from todos where id = $1", [id]);
  */
 export interface Sql {
+  transaction<T>(fn: (tx: Sql) => Promise<T>): Promise<T>;
   <T = Record<string, unknown>>(
     strings: TemplateStringsArray,
     ...values: unknown[]
@@ -80,6 +81,7 @@ function toSql(run: Run): Sql {
     for (let i = 0; i < values.length; i += 1) text += `$${i + 1}${strings[i + 1]}`;
     return run<T>(text, values);
   }) as unknown as Sql;
+  sql.transaction = (fn) => fn(sql); // Already bound to a transaction.
   sql.query = <T = Record<string, unknown>>(text: string, params: unknown[] = []) =>
     run<T>(text, params);
   return sql;
@@ -94,10 +96,26 @@ function createNeonSql(): Promise<Sql> {
     types.setTypeParser(OID_DATE, identity);
     types.setTypeParser(OID_INTERVAL, identity);
     const pool = new Pool({ connectionString: databaseUrl });
-    return toSql(async <T>(text: string, params: unknown[]) => {
+    const sql = toSql(async <T>(text: string, params: unknown[]) => {
       const res = await pool.query(text, params);
       return res.rows as T[];
     });
+    sql.transaction = async (fn) => {
+      const client = await pool.connect();
+      try {
+        await client.query("BEGIN");
+        const result = await fn(toSql(async <T>(text: string, params: unknown[]) =>
+          (await client.query(text, params)).rows as T[]));
+        await client.query("COMMIT");
+        return result;
+      } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+      } finally {
+        client.release();
+      }
+    };
+    return sql;
   })().catch((err) => {
     globalRef.__pgSqlPromise__ = undefined;
     throw err;
@@ -160,11 +178,19 @@ async function createPgliteSql(): Promise<Sql> {
     .then(migrate);
   globalRef.__pgliteMigrateChain__ = pass;
   await pass;
+  // Seed only the in-memory dev database, never a deploy migration.
+  if (import.meta.env.DEV && process.env.VITE_AUTH_ENABLED === "false") {
+    await pg.exec(`insert into "user" (id, name, email, "emailVerified")
+      values ('dev-user', 'Preview', 'preview@example.invalid', true) on conflict do nothing`);
+  }
 
-  return toSql(async <T>(text: string, params: unknown[]) => {
+  const sql = toSql(async <T>(text: string, params: unknown[]) => {
     const result = await pg.query<T>(text, params);
     return result.rows;
   });
+  sql.transaction = (fn) => pg.transaction((tx) =>
+    fn(toSql(async <T>(text: string, params: unknown[]) => (await tx.query<T>(text, params)).rows)));
+  return sql;
 }
 
 let sqlPromise: Promise<Sql> | null = null;

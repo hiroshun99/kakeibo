@@ -11,6 +11,7 @@ import appCss from "../styles.css?url";
 const APP_NAME = "家計簿";
 
 const fetchSessionUser = createServerFn({ method: "GET" }).handler(async () => {
+  if (import.meta.env.DEV && process.env.VITE_AUTH_ENABLED === "false" && !process.env.DATABASE_URL) return { id: "dev-user", email: "preview@example.invalid" };
   const { getSessionUser } = await import("@/lib/auth/verify.server");
   const u = await getSessionUser();
   return u ? { id: u.id, email: u.email } : null;

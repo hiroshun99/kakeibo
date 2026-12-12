@@ -21,6 +21,7 @@ import { Route as ReviewRouteImport } from './routes/review'
 import { Route as SettingsRouteImport } from './routes/settings'
 import { Route as TrendsRouteImport } from './routes/trends'
 import { Route as VerifyEmailRouteImport } from './routes/verify-email'
+import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ExpenseIdRouteImport } from './routes/expense.$id'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
 
@@ -84,6 +85,11 @@ const VerifyEmailRoute = VerifyEmailRouteImport.update({
   path: '/verify-email',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiMcpRoute = ApiMcpRouteImport.update({
+  id: '/api/mcp',
+  path: '/api/mcp',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ExpenseIdRoute = ExpenseIdRouteImport.update({
   id: '/$id',
   path: '/$id',
@@ -108,6 +114,7 @@ export interface FileRoutesByFullPath {
   '/settings': typeof SettingsRoute
   '/trends': typeof TrendsRoute
   '/verify-email': typeof VerifyEmailRoute
+  '/api/mcp': typeof ApiMcpRoute
   '/expense/$id': typeof ExpenseIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -124,6 +131,7 @@ export interface FileRoutesByTo {
   '/settings': typeof SettingsRoute
   '/trends': typeof TrendsRoute
   '/verify-email': typeof VerifyEmailRoute
+  '/api/mcp': typeof ApiMcpRoute
   '/expense/$id': typeof ExpenseIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -141,6 +149,7 @@ export interface FileRoutesById {
   '/settings': typeof SettingsRoute
   '/trends': typeof TrendsRoute
   '/verify-email': typeof VerifyEmailRoute
+  '/api/mcp': typeof ApiMcpRoute
   '/expense/$id': typeof ExpenseIdRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
 }
@@ -159,6 +168,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/trends'
     | '/verify-email'
+    | '/api/mcp'
     | '/expense/$id'
     | '/api/auth/$'
   fileRoutesByTo: FileRoutesByTo
@@ -175,6 +185,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/trends'
     | '/verify-email'
+    | '/api/mcp'
     | '/expense/$id'
     | '/api/auth/$'
   id:
@@ -191,6 +202,7 @@ export interface FileRouteTypes {
     | '/settings'
     | '/trends'
     | '/verify-email'
+    | '/api/mcp'
     | '/expense/$id'
     | '/api/auth/$'
   fileRoutesById: FileRoutesById
@@ -208,6 +220,7 @@ export interface RootRouteChildren {
   SettingsRoute: typeof SettingsRoute
   TrendsRoute: typeof TrendsRoute
   VerifyEmailRoute: typeof VerifyEmailRoute
+  ApiMcpRoute: typeof ApiMcpRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
 }
 
@@ -297,6 +310,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof VerifyEmailRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/mcp': {
+      id: '/api/mcp'
+      path: '/api/mcp'
+      fullPath: '/api/mcp'
+      preLoaderRoute: typeof ApiMcpRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/expense/$id': {
       id: '/expense/$id'
       path: '/$id'
@@ -338,6 +358,7 @@ const rootRouteChildren: RootRouteChildren = {
   SettingsRoute: SettingsRoute,
   TrendsRoute: TrendsRoute,
   VerifyEmailRoute: VerifyEmailRoute,
+  ApiMcpRoute: ApiMcpRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
 }
 export const routeTree = rootRouteImport

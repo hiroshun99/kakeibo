@@ -88,6 +88,9 @@ function HistoryBody() {
               <li key={group[0]!.receiptId ?? group[0]!.id} className="py-3">
                 <p className="truncate text-sm font-medium">{group[0]!.merchant || t("splitReceipt")}</p>
                 <p className="text-xs text-muted">{group[0]!.txnDate}</p>
+                {[...new Set(group.map((item) => item.memo).filter(Boolean))].map((memo) => (
+                  <p key={memo} className="mt-1 break-words text-sm text-muted">{memo}</p>
+                ))}
                 <ul className="mt-2 space-y-1">
                   {group.map((item) => (
                     <li key={item.id}>

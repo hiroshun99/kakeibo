@@ -1,5 +1,6 @@
-import { createFileRoute, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, useNavigate, Outlet, useMatchRoute } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
+import { entryKey } from "@/lib/kakeibo/entry";
 import { createTransaction, loadHome } from "@/lib/server/kakeibo";
 import { CATEGORIES, categoryLabel } from "@/lib/kakeibo/categories";
 import { presetCategories, SPLIT_PRESET_IDS, type SplitPresetId } from "@/lib/kakeibo/splits";
@@ -16,6 +17,8 @@ import { Input, Select, Textarea } from "@/components/ui/input";
 export const Route = createFileRoute("/expense")({ component: NewExpensePage });
 
 function NewExpensePage() {
+  const matchRoute = useMatchRoute();
+  if (matchRoute({ to: "/expense/$id" })) return <Outlet />;
   return (
     <AppGate>
       <ExpenseForm />
@@ -42,6 +45,7 @@ function ExpenseForm() {
   const [recurring, setRecurring] = useState(false);
   const [allocation, setAllocation] = useState<"pool" | "savings">("pool");
   const [error, setError] = useState<string | null>(null);
+  const [requestKey] = useState(entryKey);
   const [pending, setPending] = useState(false);
   const [ready, setReady] = useState(false);
 
@@ -69,12 +73,19 @@ function ExpenseForm() {
   function addLine() {
     const used = new Set(splits.map((line) => line.code));
     const next =
-      CATEGORIES.find((c) => !used.has(c.code) && c.code !== "savings" && c.code !== "housing")?.code ??
-      "other";
+      CATEGORIES.find((c) => !used.has(c.code) && c.code !== "savings" && c.code !== "housing")
+        ?.code ?? "other";
     setSplits((current) => [...current, { code: next, amount: 0 }]);
   }
 
-  if (!ready) return error ? <Screen><p className="text-sm text-danger">{error}</p></Screen> : <Splash />;
+  if (!ready)
+    return error ? (
+      <Screen>
+        <p className="text-sm text-danger">{error}</p>
+      </Screen>
+    ) : (
+      <Splash />
+    );
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -84,9 +95,7 @@ function ExpenseForm() {
       return;
     }
     const lines =
-      mode === "expense" && preset !== "single"
-        ? splits.filter((line) => line.amount > 0)
-        : [];
+      mode === "expense" && preset !== "single" ? splits.filter((line) => line.amount > 0) : [];
     if (mode === "expense" && preset !== "single" && lines.length === 0) {
       setError(t("required"));
       return;
@@ -97,37 +106,38 @@ function ExpenseForm() {
     }
     setPending(true);
     try {
-      await createTransaction({
-        data:
-          mode === "income"
+      const entry =
+        mode === "income"
+          ? {
+              kind: "income",
+              amount,
+              txnDate: date,
+              memo: memo.trim() || null,
+              merchant: merchant.trim() || null,
+              incomeAllocation: allocation,
+            }
+          : preset === "single"
             ? {
-                kind: "income",
                 amount,
+                categoryCode: category,
                 txnDate: date,
                 memo: memo.trim() || null,
                 merchant: merchant.trim() || null,
-                incomeAllocation: allocation,
+                recurring,
               }
-            : preset === "single"
-              ? {
-                  amount,
-                  categoryCode: category,
-                  txnDate: date,
-                  memo: memo.trim() || null,
-                  merchant: merchant.trim() || null,
-                  recurring,
-                }
-              : {
-                  txnDate: date,
-                  memo: memo.trim() || null,
-                  merchant: merchant.trim() || null,
-                  lines: lines.map((line) => ({ categoryCode: line.code, amount: line.amount })),
-                },
-      });
+            : {
+                txnDate: date,
+                memo: memo.trim() || null,
+                merchant: merchant.trim() || null,
+                lines: lines.map((line) => ({ categoryCode: line.code, amount: line.amount })),
+              };
+      await createTransaction({ data: { ...entry, requestId: requestKey(entry) } });
       await navigate({ to: "/" });
     } catch (err) {
       const message = err instanceof Error ? err.message : "";
-      setError(message === "future" || message.includes("future") ? t("futureDate") : t("saveFailed"));
+      setError(
+        message === "future" || message.includes("future") ? t("futureDate") : t("saveFailed"),
+      );
       setPending(false);
     }
   }
@@ -183,7 +193,10 @@ function ExpenseForm() {
         ) : (
           <div className="space-y-3">
             {splits.map((line, index) => (
-              <div key={`${line.code}-${index}`} className="rounded-xl bg-surface p-3 shadow-[var(--shadow-border)]">
+              <div
+                key={`${line.code}-${index}`}
+                className="rounded-xl bg-surface p-3 shadow-[var(--shadow-border)]"
+              >
                 <div className="mb-2 flex items-center justify-between gap-2">
                   <Label htmlFor={`split-cat-${index}`}>{t("category")}</Label>
                   {splits.length > 1 ? (
@@ -230,14 +243,22 @@ function ExpenseForm() {
             ))}
             <div className="flex items-center justify-between gap-3">
               {splits.length < 6 ? (
-                <button type="button" className="min-h-11 text-sm font-medium text-accent" onClick={addLine}>
+                <button
+                  type="button"
+                  className="min-h-11 text-sm font-medium text-accent"
+                  onClick={addLine}
+                >
                   {t("addLine")}
                 </button>
               ) : (
                 <span />
               )}
               <p className="text-sm font-semibold tabular-nums">
-                {t("receiptTotal")} {formatMoney(splits.reduce((sum, line) => sum + line.amount, 0), currency)}
+                {t("receiptTotal")}{" "}
+                {formatMoney(
+                  splits.reduce((sum, line) => sum + line.amount, 0),
+                  currency,
+                )}
               </p>
             </div>
           </div>
@@ -318,7 +339,12 @@ function ExpenseForm() {
         ) : null}
         <FieldError>{error}</FieldError>
         <div className="flex gap-3">
-          <Button type="button" variant="secondary" className="flex-1" onClick={() => navigate({ to: "/" })}>
+          <Button
+            type="button"
+            variant="secondary"
+            className="flex-1"
+            onClick={() => navigate({ to: "/" })}
+          >
             {t("cancel")}
           </Button>
           <Button type="submit" className="flex-1" disabled={pending}>

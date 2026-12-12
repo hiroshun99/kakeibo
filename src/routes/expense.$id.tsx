@@ -1,6 +1,11 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
-import { deleteTransaction, getTransaction, loadHome, updateTransaction } from "@/lib/server/kakeibo";
+import {
+  deleteTransaction,
+  getTransaction,
+  loadHome,
+  updateTransaction,
+} from "@/lib/server/kakeibo";
 import { CATEGORIES, categoryLabel } from "@/lib/kakeibo/categories";
 import type { CategoryCode, Currency } from "@/lib/kakeibo/types";
 import { AppGate } from "@/components/gate";
@@ -59,7 +64,14 @@ function EditForm() {
       .catch(() => setError(t("saveFailed")));
   }, [id, t]);
 
-  if (!ready) return error ? <Screen><p className="text-sm text-danger">{error}</p></Screen> : <Splash />;
+  if (!ready)
+    return error ? (
+      <Screen>
+        <p className="text-sm text-danger">{error}</p>
+      </Screen>
+    ) : (
+      <Splash />
+    );
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
@@ -111,96 +123,116 @@ function EditForm() {
         {kind === "income" ? t("incomeTitle") : t("editExpense")}
       </h1>
       <form onSubmit={onSubmit} className="mt-6 space-y-4">
-        <MoneyField
-          id="amount"
-          label={t("amount")}
-          currency={currency}
-          minor={amount}
-          onMinor={setAmount}
-          minZero={false}
-        />
-        {kind === "income" ? (
-          <div>
-            <Label htmlFor="allocation">{t("incomeTab")}</Label>
-            <Select
-              id="allocation"
-              value={allocation}
-              onChange={(e) => setAllocation(e.target.value === "savings" ? "savings" : "pool")}
-            >
-              <option value="pool">{t("allocatePool")}</option>
-              <option value="savings">{t("allocateSavings")}</option>
-            </Select>
-          </div>
-        ) : (
-          <div>
-            <Label htmlFor="category">{t("category")}</Label>
-            <Select
-              id="category"
-              value={category}
-              onChange={(e) => setCategory(e.target.value as CategoryCode)}
-            >
-              {CATEGORIES.map((c) => (
-                <option key={c.code} value={c.code}>
-                  {categoryLabel(c.code, locale)}
-                </option>
-              ))}
-            </Select>
-          </div>
+        {source === "system" && (
+          <p className="text-sm text-muted">
+            {locale === "ja"
+              ? "月末の自動貯蓄です。金額を変更するには元の収支を編集してください。"
+              : "Automatic savings. Edit the original transactions to change the amount."}
+          </p>
         )}
-        {source === "user" ? (
+        <fieldset className="space-y-4" disabled={source === "system"}>
+          <MoneyField
+            id="amount"
+            label={t("amount")}
+            currency={currency}
+            minor={amount}
+            onMinor={setAmount}
+            minZero={false}
+          />
+          {kind === "income" ? (
+            <div>
+              <Label htmlFor="allocation">{t("incomeTab")}</Label>
+              <Select
+                id="allocation"
+                value={allocation}
+                onChange={(e) => setAllocation(e.target.value === "savings" ? "savings" : "pool")}
+              >
+                <option value="pool">{t("allocatePool")}</option>
+                <option value="savings">{t("allocateSavings")}</option>
+              </Select>
+            </div>
+          ) : (
+            <div>
+              <Label htmlFor="category">{t("category")}</Label>
+              <Select
+                id="category"
+                value={category}
+                onChange={(e) => setCategory(e.target.value as CategoryCode)}
+              >
+                {CATEGORIES.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {categoryLabel(c.code, locale)}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
+          {source === "user" ? (
+            <div>
+              <Label htmlFor="merchant">{t("merchant")}</Label>
+              <Input
+                id="merchant"
+                maxLength={40}
+                value={merchant}
+                onChange={(e) => setMerchant(e.target.value.slice(0, 40))}
+                placeholder={t("merchantPlaceholder")}
+              />
+            </div>
+          ) : null}
           <div>
-            <Label htmlFor="merchant">{t("merchant")}</Label>
+            <Label htmlFor="date">{t("date")}</Label>
             <Input
-              id="merchant"
-              maxLength={40}
-              value={merchant}
-              onChange={(e) => setMerchant(e.target.value.slice(0, 40))}
-              placeholder={t("merchantPlaceholder")}
+              id="date"
+              type="date"
+              max={today}
+              value={date}
+              onChange={(e) => setDate(e.target.value)}
+              required
             />
           </div>
-        ) : null}
-        <div>
-          <Label htmlFor="date">{t("date")}</Label>
-          <Input
-            id="date"
-            type="date"
-            max={today}
-            value={date}
-            onChange={(e) => setDate(e.target.value)}
-            required
-          />
-        </div>
-        <div>
-          <Label htmlFor="memo">{t("memo")}</Label>
-          <Textarea
-            id="memo"
-            maxLength={100}
-            value={memo}
-            onChange={(e) => setMemo(e.target.value.slice(0, 100))}
-            placeholder={t("memoPlaceholder")}
-          />
-          <Hint>{memo.length}/100</Hint>
-        </div>
-        {kind === "expense" && source === "user" ? (
-          <label className="flex min-h-11 items-center gap-3 text-sm">
-            <input
-              type="checkbox"
-              checked={recurring}
-              onChange={(e) => setRecurring(e.target.checked)}
+          <div>
+            <Label htmlFor="memo">{t("memo")}</Label>
+            <Textarea
+              id="memo"
+              maxLength={100}
+              value={memo}
+              onChange={(e) => setMemo(e.target.value.slice(0, 100))}
+              placeholder={t("memoPlaceholder")}
             />
-            {t("recurring")}
-          </label>
-        ) : null}
+            <Hint>{memo.length}/100</Hint>
+          </div>
+          {kind === "expense" && source === "user" ? (
+            <label className="flex min-h-11 items-center gap-3 text-sm">
+              <input
+                type="checkbox"
+                checked={recurring}
+                onChange={(e) => setRecurring(e.target.checked)}
+              />
+              {t("recurring")}
+            </label>
+          ) : null}
+        </fieldset>
         <FieldError>{error}</FieldError>
         <div className="flex gap-3">
-          <Button type="button" variant="secondary" className="flex-1" onClick={() => navigate({ to: "/history" })}>
+          <Button
+            type="button"
+            variant="secondary"
+            className="flex-1"
+            onClick={() => navigate({ to: "/history" })}
+          >
             {t("cancel")}
           </Button>
-          <Button type="submit" className="flex-1" disabled={pending}>
+          <Button type="submit" className="flex-1" disabled={pending || source === "system"}>
             {pending ? t("loading") : t("save")}
           </Button>
         </div>
-        <Button type="button" variant="danger" className="w-full" disabled={pending} onClick={() => void onDelete()}>
+        <Button
+          type="button"
+          variant="danger"
+          className="w-full"
+          disabled={pending}
+          onClick={() => void onDelete()}
+        >
           {t("delete")}
         </Button>
       </form>

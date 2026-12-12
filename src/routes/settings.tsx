@@ -1,3 +1,4 @@
+import { DailyLimit } from "@/components/daily-limit";
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
@@ -37,6 +38,8 @@ function SettingsBody() {
   const [housingType, setHousingType] = useState<HousingType>("rent");
   const [hasCar, setHasCar] = useState(true);
   const [housingActual, setHousingActual] = useState(0);
+  const [openingSavings, setOpeningSavings] = useState(0);
+  const [dailyLimit,setDailyLimit]=useState<number|null>(null);
   const [insuranceActual, setInsuranceActual] = useState(0);
   const [cycleMode, setCycleMode] = useState<CycleMode>("calendar");
   const [payday, setPayday] = useState(25);
@@ -58,6 +61,8 @@ function SettingsBody() {
       setHousingType(boot.profile.housingType);
       setHasCar(boot.profile.hasCar);
       setHousingActual(boot.profile.housingActual);
+      setOpeningSavings(boot.profile.openingSavings);
+      setDailyLimit(boot.profile.dailyLimit);
       setInsuranceActual(boot.profile.insuranceActual);
       setCycleMode(boot.profile.cycleMode);
       setPayday(boot.profile.payday);
@@ -68,21 +73,18 @@ function SettingsBody() {
 
   useEffect(() => {
     if (!profile || locale === profile.locale) return;
+    // A language change must not persist unfinished edits in either form.
     void saveProfile({
       data: {
         locale,
-        netIncome,
-        householdSize,
-        housingType,
-        hasCar,
-        housingActual,
-        insuranceActual,
-        cycleMode,
-        payday,
-        rollover,
-        savingsGoal,
+        netIncome: profile.netIncome,
+        householdSize: profile.householdSize,
+        housingType: profile.housingType,
+        hasCar: profile.hasCar,
+        housingActual: profile.housingActual,
+        insuranceActual: profile.insuranceActual,
       },
-    }).then((result) => setProfile(result.profile));
+    }).then((result) => setProfile(result.profile)).catch(() => setError(t("saveFailed")));
   }, [locale]);
 
   if (!profile) return <Splash />;
@@ -100,6 +102,8 @@ function SettingsBody() {
           housingType,
           hasCar,
           housingActual,
+          openingSavings,
+          dailyLimit,
           insuranceActual,
           cycleMode,
           payday,
@@ -209,6 +213,7 @@ function SettingsBody() {
           minor={insuranceActual}
           onMinor={setInsuranceActual}
         />
+        <DailyLimit currency={profile.currency} value={dailyLimit} onChange={setDailyLimit}/>
         <FieldError>{error}</FieldError>
         <Button type="submit" className="w-full" disabled={pending}>
           {pending ? t("loading") : t("save")}
@@ -216,7 +221,7 @@ function SettingsBody() {
       </form>
 
       <form onSubmit={onSave} className="mt-4 space-y-4 rounded-xl bg-surface p-4 shadow-[var(--shadow-border)]">
-        <p className="text-sm font-semibold">{t("cycle")}</p>
+        <p className="text-sm font-semibold">{t("cycle")}{locale === "ja" ? "・貯金" : " and savings"}</p>
         <div>
           <Label htmlFor="cycle">{t("cycle")}</Label>
           <Select
@@ -253,6 +258,16 @@ function SettingsBody() {
             <option value="off">{t("off")}</option>
           </Select>
           <Hint>{t("rolloverHint")}</Hint>
+        </div>
+        <div>
+          <MoneyField
+            id="opening-savings"
+            label={locale === "ja" ? "貯金の開始残高" : "Opening savings balance"}
+            currency={profile.currency}
+            minor={openingSavings}
+            onMinor={setOpeningSavings}
+          />
+          <Hint>{locale === "ja" ? "家計簿を始めた時点の貯金額です。記録済みの貯蓄は自動で加算されます。" : "Enter savings before you started tracking. Recorded savings are added automatically."}</Hint>
         </div>
         <MoneyField
           id="savings-goal"
