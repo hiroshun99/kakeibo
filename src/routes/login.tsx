@@ -1,5 +1,5 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { authClient } from "@/lib/auth/client";
 import { prepareLogin, recordLoginAttempt } from "@/lib/server/auth-flows";
 import { isEmail, normalizeEmail, passwordValid } from "@/lib/kakeibo/password";
@@ -23,6 +23,8 @@ function LoginPage() {
 
 function LoginForm() {
   const { t } = useI18n();
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -67,33 +69,35 @@ function LoginForm() {
         <h2 className="text-lg font-semibold">{t("signIn")}</h2>
         <LanguageToggle />
       </div>
-      <form onSubmit={onSubmit} className="space-y-4">
-        <div>
-          <Label htmlFor="email">{t("email")}</Label>
-          <Input
-            id="email"
-            type="email"
-            autoComplete="email"
-            value={email}
-            onChange={(e) => setEmail(e.target.value)}
-            required
-          />
-        </div>
-        <div>
-          <Label htmlFor="password">{t("password")}</Label>
-          <Input
-            id="password"
-            type="password"
-            autoComplete="current-password"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-          />
-        </div>
-        <FieldError>{error}</FieldError>
-        <Button type="submit" className="w-full" disabled={pending}>
-          {pending ? t("loading") : t("signIn")}
-        </Button>
+      <form onSubmit={onSubmit}>
+        <fieldset disabled={!ready || pending} className="min-w-0 space-y-4">
+          <div>
+            <Label htmlFor="email">{t("email")}</Label>
+            <Input
+              id="email"
+              type="email"
+              autoComplete="email"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+          </div>
+          <div>
+            <Label htmlFor="password">{t("password")}</Label>
+            <Input
+              id="password"
+              type="password"
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </div>
+          <FieldError>{error}</FieldError>
+          <Button type="submit" className="w-full" disabled={pending}>
+            {pending ? t("loading") : t("signIn")}
+          </Button>
+        </fieldset>
       </form>
       <div className="mt-5 flex flex-col gap-2 text-sm">
         <Link to="/register" className="text-muted">
