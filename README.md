@@ -2,11 +2,13 @@
 
 <p align="center">
   <strong>次の給料日まで、今日はあといくら使える？</strong><br>
-  手取りを14の予算に分け、住居費・保険料・貯蓄を確保したうえで、今日使える金額を表示します。
+  手取りを14の予算に分け、住居費・保険料・貯蓄を確保したうえで、今日使える金額を表示します。<br>
+  Muse などのAIエージェントがカード利用通知を検知し、<strong>1日3回</strong>、支出を自動で記録します。
 </p>
 
 <p align="center">
   <a href="https://kakeibo-home.vercel.app/"><strong>家計簿を開く</strong></a>　·　
+  <a href="#カード利用通知からの自動記録">自動記録の仕組み</a>　·　
   <a href="#はじめ方">はじめ方</a>　·　
   <a href="#english">English</a>　·　
   <a href="#開発者向け">開発者向け</a>
@@ -19,6 +21,20 @@
 </p>
 
 <p align="center"><sub>ホームで記録 → 履歴で確認 → 推移で振り返り。画面内の金額はすべて架空の例です。</sub></p>
+
+## カード利用通知からの自動記録
+
+カードで支払うたびに家計簿を開く必要はありません。Muse などの外部AIエージェントは、カードの利用通知を受け取ると、次の登録時刻に新しい取引をまとめて家計簿に書き込みます。**登録のタイミングは1日3回**です。
+
+```mermaid
+flowchart LR
+    A["カード利用通知"] -->|検知| B["Muse などのAIエージェント"]
+    B -->|1日3回まとめて登録| C["家計簿の履歴・予算"]
+```
+
+たとえば、前回の書き込み後にカフェで450円、スーパーで1,280円をカードで支払うと、次の書き込みで2件が履歴に並びます。ホームの支出合計には1,730円が加わります。
+
+通知の検知と書き込みのスケジュールは、外部エージェント側で設定します。支払い直後はまだ履歴に載っていないことがあるので、同じ支出を手入力する前に次の反映を待つと、二重登録を防げます。現金など通知の届かない支出は、ホームの「文章で記録」や「すぐ記録」で追加できます。
 
 ## はじめ方
 
@@ -90,7 +106,9 @@
 
 [Open Kakeibo](https://kakeibo-home.vercel.app/) to see how much you can spend today after setting aside housing, insurance and savings. Choose Japanese or English, select JPY or MYR, and enter your take-home pay and household details to get a budget across 14 categories. The currency is fixed after setup.
 
-Tap a category and an amount for quick entry, or enter one expense in Japanese, such as `今日GrabでRM12.50`. Review the date, amount and category before saving. You can also split receipts, track spending by payday, and compare six budget periods. Password recovery is currently unavailable.
+**Automatic card expense tracking.** An external AI agent such as Muse detects card transaction notifications and writes new transactions to Kakeibo in batches **three times a day**. Configure notification access and the schedule in the agent. Check History after the next batch before adding a card purchase manually.
+
+For cash purchases or other expenses without notifications, tap a category and an amount for quick entry, or enter one expense in Japanese, such as `今日GrabでRM12.50`. Review the date, amount and category before saving. You can also split receipts, track spending by payday, and compare six budget periods. Password recovery is currently unavailable.
 
 ## 開発者向け
 
@@ -115,4 +133,4 @@ npm run dev
 | `npm run build` | 本番用ビルドと、接続先を設定した場合のDBマイグレーション |
 
 - **更新情報**　ビルド日時、コミットIDの先頭7文字、公開コミットの件名を使用します。英語の更新内容はコミット本文の独立した行に `Release-en: ` を付けて指定できます。Git情報が取得できない項目は省略します。
-- **外部連携**　[MCPの試作と検証手順](MCP.md) は開発環境専用です。公開版の文章入力は通常の認証付き支出登録を使用します。
+- **開発用MCP**　[外部エージェントによる自動記録](#カード利用通知からの自動記録)とは別に、[MCPの試作と検証手順](MCP.md) を開発環境向けに用意しています。公開版の文章入力は通常の認証付き支出登録を使用します。
