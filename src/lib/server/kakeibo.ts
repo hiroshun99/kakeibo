@@ -134,6 +134,7 @@ export type HomeCategory = {
 };
 
 export type HomePayload = {
+  userId: string;
   profile: PublicProfile;
   currentYearMonth: string;
   todayYmd: string;
@@ -995,6 +996,7 @@ async function buildHome(
   const quick = isCurrentMonth ? await quickCategories(sql, userId, profile.locale, now.ymd) : [];
 
   return {
+    userId,
     profile: toPublic(profile),
     currentYearMonth: currentId,
     todayYmd: now.ymd,
@@ -1190,6 +1192,7 @@ export const createTransaction = createServerFn({ method: "POST" })
   .validator(
     (data: {
       requestId?: string;
+      expectedLedger?: { userId: string; currency: Currency };
       amount?: number;
       categoryCode?: string;
       txnDate: string;
@@ -1207,6 +1210,11 @@ export const createTransaction = createServerFn({ method: "POST" })
       const profile = await loadProfile(sql, context.userId);
       if (!profile || !profile.onboarding_completed_at) {
         throw new AppError("onboarding", "incomplete", 400);
+      }
+      // A different account may have signed in since the user reviewed this entry.
+      const expected = data.expectedLedger;
+      if (expected && (expected.userId !== context.userId || expected.currency !== profile.currency)) {
+        throw new AppError("invalid", "ledger_changed", 409);
       }
       const parsed = parseEntry(data);
       const today = zonedNow(householdTimeZone(profile.currency)).ymd;

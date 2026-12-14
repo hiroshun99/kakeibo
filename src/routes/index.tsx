@@ -138,9 +138,14 @@ function HomeBody() {
           </div>
         ) : null}
 
-        {import.meta.env.DEV &&
-          import.meta.env.VITE_AUTH_ENABLED === "false" &&
-          data.isCurrentMonth && <ExpenseChat onSaved={() => setReloadKey((n) => n + 1)} />}
+        {data.isCurrentMonth && (
+          <ExpenseChat
+            key={data.userId + ":" + currency}
+            userId={data.userId}
+            currency={currency}
+            onSaved={() => setReloadKey((n) => n + 1)}
+          />
+        )}
         <Overview data={data} />
         {data.pace?.alreadyShort ? (
           <div className="mt-3 rounded-lg bg-danger-soft px-3 py-2 text-sm text-danger">

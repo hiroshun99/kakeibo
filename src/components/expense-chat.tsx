@@ -1,95 +1,94 @@
-import { useState } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { MessageSquareText, ArrowRight, Check } from "lucide-react";
+import { toast } from "sonner";
 import { CATEGORIES } from "@/lib/kakeibo/categories";
+import { householdTimeZone, zonedNow } from "@/lib/kakeibo/dates";
+import { entryKey } from "@/lib/kakeibo/entry";
+import { formatMoney } from "@/lib/kakeibo/money";
+import { parseExpense } from "@/lib/kakeibo/natural";
+import type { CategoryCode, Currency } from "@/lib/kakeibo/types";
+import { createTransaction } from "@/lib/server/kakeibo";
 import { Button } from "./ui/button";
 import { useI18n } from "./locale";
-import { toast } from "sonner";
 
-type Draft = {
-  draftId: string;
-  txnDate: string;
-  display: string;
-  categoryCode: string;
-  memo: string;
-};
-async function call<T>(name: string, args: Record<string, unknown>): Promise<T> {
-  const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([
-    import("@modelcontextprotocol/sdk/client/index.js"),
-    import("@modelcontextprotocol/sdk/client/streamableHttp.js"),
-  ]);
-  const client = new Client({ name: "kakeibo-ui", version: "0.1.0" });
-  try {
-    await client.connect(new StreamableHTTPClientTransport(new URL("/api/mcp", location.origin)));
-    const res = await client.callTool({ name, arguments: args });
-    const block = (res.content as { text: string }[])[0];
-    const data = JSON.parse(block.text);
-    if (res.isError) throw Error(data.error);
-    return data;
-  } finally {
-    await client.close();
-  }
-}
-export function ExpenseChat({ onSaved }: { onSaved: () => void }) {
+type Props = { userId: string; currency: Currency; onSaved: () => void };
+
+export function ExpenseChat({ userId, currency, onSaved }: Props) {
   const [text, setText] = useState("");
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft] = useState<ReturnType<typeof parseExpense> | null>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
+  const requestKey = useRef(entryKey());
+  const saving = useRef(false);
   const { locale } = useI18n();
   const ja = locale === "ja";
-  async function run(save: boolean, categoryCode?: string) {
-    if (pending) return;
+  const example = currency === "JPY" ? "昨日スーパーで1,280円" : "昨日スーパーでRM12.50";
+
+  function review(event: FormEvent) {
+    event.preventDefault();
+    if (draft || saving.current) return;
+    setError("");
+    try {
+      const today = zonedNow(householdTimeZone(currency)).ymd;
+      setDraft(parseExpense(text, today, currency));
+    } catch (err) {
+      setError(
+        ja && err instanceof Error
+          ? err.message
+          : "Enter one expense in Japanese with one amount in your ledger currency and a valid date.",
+      );
+    }
+  }
+
+  async function save() {
+    if (!draft || saving.current) return;
+    saving.current = true;
     setPending(true);
     setError("");
     try {
-      if (save && draft) {
-        const res = await call<{ saved: boolean }>("confirm_expense", {
-          draftId: draft.draftId,
-          confirmed: true,
-        });
-        if (!res.saved) throw Error();
-        toast.success(draft.display + (ja ? " を記録しました" : " saved"));
-        setText("");
-        setDraft(null);
-        onSaved();
-      } else {
-        setDraft(null);
-        setDraft(await call<Draft>("preview_expense", { text, categoryCode }));
-      }
-    } catch (e) {
+      await createTransaction({
+        data: {
+          ...draft,
+          expectedLedger: { userId, currency },
+          requestId: requestKey.current(draft),
+        },
+      });
+      requestKey.current = entryKey();
+      toast.success(formatMoney(draft.amount, currency) + (ja ? " を記録しました" : " saved"));
+      setText("");
       setDraft(null);
+      onSaved();
+    } catch {
       setError(
-        save
-          ? "保存結果を履歴で確認してください。"
-          : e instanceof SyntaxError
-            ? "読み取れませんでした。入力内容を確認してください。"
-            : (e as Error).message || "接続できませんでした。",
+        ja
+          ? "保存を確認できませんでした。履歴を確認し、未登録の場合はそのまま再試行してください。"
+          : "Could not confirm the save. Check history and retry without editing if missing.",
       );
     } finally {
+      saving.current = false;
       setPending(false);
     }
   }
+
   return (
-    <form
-      className="tile expense-chat text-sm"
-      onSubmit={(e) => {
-        e.preventDefault();
-        if (!draft) void run(false);
-      }}
-    >
-      <label htmlFor="expense-note" className="flex items-center gap-2 font-semibold">
-        <MessageSquareText size={18} className="text-accent" />
-        {ja ? "文章で記録" : "Japanese expense entry"}
-        <small className="text-muted font-normal">MCP · Preview</small>
-      </label>
+    <form className="tile expense-chat text-sm" onSubmit={review}>
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <label htmlFor="expense-note" className="flex items-center gap-2 font-semibold">
+          <MessageSquareText size={18} className="text-accent" />
+          {ja ? "文章で記録" : "Japanese expense entry"}
+        </label>
+        <span className="text-xs text-muted">{ja ? "支出は1件ずつ" : "One expense at a time"}</span>
+      </div>
       <div className="mt-3 flex gap-2">
         <input
           id="expense-note"
-          className="min-h-11 min-w-0 flex-1 bg-bg rounded-lg px-3"
+          className="min-h-11 min-w-0 flex-1 bg-bg rounded-lg px-3 text-base"
           maxLength={100}
           disabled={pending}
           required
           value={text}
-          placeholder="例：昨日スーパーで1,280円"
+          autoComplete="off"
+          placeholder={example}
           onChange={(e) => {
             setText(e.target.value);
             setDraft(null);
@@ -97,9 +96,8 @@ export function ExpenseChat({ onSaved }: { onSaved: () => void }) {
           }}
         />
         {!draft && (
-          <Button type="submit" disabled={!text.trim() || pending}>
-            {pending ? "…" : ja ? "確認" : "Review"}
-            <ArrowRight size={16} />
+          <Button type="submit" disabled={!text.trim()} className="px-3">
+            {ja ? "確認" : "Review"} <ArrowRight size={16} />
           </Button>
         )}
       </div>
@@ -111,13 +109,16 @@ export function ExpenseChat({ onSaved }: { onSaved: () => void }) {
       {draft && (
         <div className="flex flex-wrap gap-3 items-center mt-3" aria-live="polite">
           <span>{draft.txnDate}</span>
-          <strong className="text-lg">{draft.display}</strong>
+          <strong className="text-lg">{formatMoney(draft.amount, currency)}</strong>
           <select
-            className="bg-bg rounded-lg p-2"
+            className="bg-bg rounded-lg px-2 min-h-11 text-base"
             aria-label={ja ? "分類" : "Category"}
             value={draft.categoryCode}
             disabled={pending}
-            onChange={(e) => void run(false, e.target.value)}
+            onChange={(e) => {
+              setError("");
+              setDraft({ ...draft, categoryCode: e.target.value as CategoryCode });
+            }}
           >
             {CATEGORIES.filter((c) => c.code !== "savings").map((c) => (
               <option key={c.code} value={c.code}>
@@ -125,18 +126,22 @@ export function ExpenseChat({ onSaved }: { onSaved: () => void }) {
               </option>
             ))}
           </select>
-          <Button
-            className="ml-auto"
-            variant="ghost"
-            disabled={pending}
-            onClick={() => setDraft(null)}
-          >
-            {ja ? "戻る" : "Back"}
-          </Button>
-          <Button disabled={pending} onClick={() => void run(true)}>
-            <Check size={16} />
-            {ja ? "記録する" : "Save"}
-          </Button>
+          <div className="ml-auto flex gap-2">
+            <Button
+              variant="ghost"
+              disabled={pending}
+              onClick={() => {
+                setDraft(null);
+                setError("");
+              }}
+            >
+              {ja ? "戻る" : "Back"}
+            </Button>
+            <Button disabled={pending} onClick={() => void save()}>
+              <Check size={16} />
+              {pending ? "…" : ja ? "記録する" : "Save"}
+            </Button>
+          </div>
         </div>
       )}
     </form>

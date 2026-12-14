@@ -26,3 +26,20 @@ test("savings transfers and incomplete decimals must not become ordinary expense
   assert.throws(() => parse("貯金に5000円"));
   assert.throws(() => parse("コーヒー RM.50", "MYR"));
 });
+
+test("review uses the ledger date, keeps the memo and suggests a category", () => {
+  assert.deepEqual(parse("ランチ950円"), {
+    txnDate: "2026-01-01",
+    amount: 950,
+    categoryCode: "dining_leisure",
+    memo: "ランチ950円",
+  });
+  assert.deepEqual(parse("一昨日GrabでRM12.50", "MYR"), {
+    txnDate: "2025-12-30",
+    amount: 1250,
+    categoryCode: "transport",
+    memo: "一昨日GrabでRM12.50",
+  });
+  assert.equal(parse("お店で500円").categoryCode, "other");
+  assert.throws(() => parse("交通費200円", "MYR"));
+});
