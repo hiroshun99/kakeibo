@@ -1,6 +1,10 @@
 import type { Locale } from "./types.ts";
 
 const DICT = {
+  appInfo: { ja: "アプリ情報", en: "App information" },
+  appUpdated: { ja: "最終更新日時", en: "Last updated" },
+  appVersion: { ja: "バージョン", en: "Version" },
+  appChanges: { ja: "更新内容", en: "What’s new" },
   appName: { ja: "家計簿", en: "Kakeibo" },
   tagline: { ja: "", en: "Household budget" },
   authFailed: {

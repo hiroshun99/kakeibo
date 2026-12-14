@@ -1,3 +1,4 @@
+import { appRelease } from "./scripts/app-release.mjs";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Plugin } from "vite";
@@ -146,6 +147,7 @@ function authPopupPlugin(): Plugin {
 // The dev server starts once `src/router.tsx` and `src/routes/` exist — see
 // AGENTS.md § "First scaffold".
 export default defineConfig(({ command, isPreview }) => ({
+  define: { __APP_RELEASE__: JSON.stringify(appRelease()) },
   server: {
     host: "0.0.0.0",
     port: 8080,

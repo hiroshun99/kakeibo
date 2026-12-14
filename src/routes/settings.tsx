@@ -1,3 +1,4 @@
+import { AppInfo } from "@/components/app-info";
 import { DailyLimit } from "@/components/daily-limit";
 import { createFileRoute } from "@tanstack/react-router";
 import { useEffect, useState, type FormEvent } from "react";
@@ -317,6 +318,7 @@ function SettingsBody() {
         <p className="mb-3 text-sm font-semibold">{t("signOut")}</p>
         <UserButton />
       </section>
+      <AppInfo currency={profile.currency} />
       <BottomNav />
     </Screen>
   );
